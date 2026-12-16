@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,10 @@ import {
   explainEvidenceGateV1,
   verifyEvidenceGateV1,
 } from '../dist/index.js';
+
+const MAX_IMAGE_BYTES = 512 * 1024 * 1024;
+const MAX_JSON_BYTES = 16 * 1024 * 1024;
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
 
 function usage() {
   console.log(`Evidence Gate CLI
@@ -24,7 +28,7 @@ is supplied separately and is always verified from its bytes.`);
 
 function parseArgs(args) {
   const positional = [];
-  const flags = {};
+  const flags = Object.create(null);
   let help = false;
   let repeated;
 
@@ -39,7 +43,7 @@ function parseArgs(args) {
       const value = args[++i];
       // A following option is not a value: `--out --result` must not write
       // the result to a file named "--result".
-      if (!value || value.startsWith('--'))
+      if (!value || value.trim().length === 0 || value.startsWith('--'))
         throw new Error(`${arg} requires a value.`);
       // The last of two values would silently win. Report it only after the
       // checks that already existed, so their errors keep their order.
@@ -62,12 +66,35 @@ function required(flags, name) {
   return path.resolve(process.cwd(), flags[name]);
 }
 
-function readJson(file) {
-  return JSON.parse(readFileSync(file, 'utf8'));
+function readBoundedFileBytes(file, maxBytes, label) {
+  const metadata = statSync(file, { bigint: true });
+  if (!metadata.isFile()) {
+    throw new Error(`${label} must point to a regular file.`);
+  }
+  if (metadata.size > BigInt(maxBytes)) {
+    throw new Error(`${label} exceeds ${maxBytes} bytes.`);
+  }
+  const bytes = Uint8Array.from(readFileSync(file));
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(`${label} exceeds ${maxBytes} bytes.`);
+  }
+  return bytes;
+}
+
+function readJson(file, label) {
+  const bytes = readBoundedFileBytes(file, MAX_JSON_BYTES, label);
+  let text;
+  try {
+    text = UTF8.decode(bytes);
+  } catch {
+    throw new Error(`${label} is not valid UTF-8.`);
+  }
+  const normalized = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  return JSON.parse(normalized);
 }
 
 function readRequest(file, image) {
-  const request = readJson(file);
+  const request = readJson(file, 'Evidence Gate request JSON');
   if (!request || typeof request !== 'object' || Array.isArray(request)) {
     throw new Error('Evidence Gate request JSON must be an object.');
   }
@@ -101,13 +128,20 @@ export function runEvidenceGate(args) {
       throw new Error(`Unexpected argument: ${positional[1]}.`);
     return { help: true };
   }
-  const image = Uint8Array.from(readFileSync(required(flags, 'image')));
+  const image = readBoundedFileBytes(
+    required(flags, 'image'),
+    MAX_IMAGE_BYTES,
+    'Evidence Gate image'
+  );
   const request = readRequest(required(flags, 'request'), image);
   let output;
   if (command === 'check') {
     output = { value: evaluateEvidenceGateV1(request), out: flags.out };
   } else {
-    const result = readJson(required(flags, 'result'));
+    const result = readJson(
+      required(flags, 'result'),
+      'Evidence Gate result JSON'
+    );
     verifyEvidenceGateV1(result, request);
     output = { value: explainEvidenceGateV1(result, request), out: flags.out };
   }
